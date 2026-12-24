@@ -154,10 +154,10 @@
     "health_check_command": "elixir -v"
   },
   "erlang": {
-    "image": "erlang:27-alpine",
+    "image": "erlang:27-slim",
     "filename": "solution.erl",
     "compile_command": "erlc -o /app /app/solution.erl",
-    "run_command": "erl -noshell -pa /app -eval 'solution:main(), halt().'",
+    "run_command": "erl -noshell -pa /app -s solution main -s init stop",
     "timeout_ms": 5000,
     "memory_mb": 128,
     "health_check_command": "erl -eval 'erlang:display(erlang:system_info(otp_release)), halt().'  -noshell"
