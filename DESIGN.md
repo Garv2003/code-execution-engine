@@ -99,15 +99,16 @@ language is a config change, not a code change.
    is written to Redis (`cee:job:{id}`, status `queued`, 24 h TTL) and, if
    Postgres is configured, upserted there. The full `Job` is `LPUSH`ed onto the
    Redis list `cee:job_queue`. The handler returns `202 Accepted` with
-   `{id, status:"queued"}` — it never blocks on execution.
+   `{id, status:"queued"}` — it never blocks on execution. When
+   `MAX_QUEUED_JOBS` are already waiting it returns `429` instead.
 
 2. **Queue.** `cee:job_queue` is a plain Redis list used as a FIFO work queue.
    Producers `LPUSH`; workers `BRPOP` (blocking pop) from the other end.
 
 3. **Worker.** `WorkerPool` starts `MAX_WORKERS` goroutines (default 10). Each
    loops on `BRPOP`, marks the record `running` (persisting to Redis and
-   Postgres), and calls `sandbox.Run(job)` with a context deadline equal to the
-   job's timeout.
+   Postgres), and calls `sandbox.Run(job)`, which enforces the job's timeout
+   from the moment the program starts.
 
 4. **Sandbox.** The sandbox creates one fresh container per run, copies the
    source in, streams stdin/stdout/stderr, waits for exit (or timeout/OOM), and
@@ -118,13 +119,11 @@ language is a config change, not a code change.
    to `cee:result:{id}` with a 15 min TTL, and `PUBLISH`es it to the pub/sub
    channel `result:{id}`.
 
-6. **Deliver over SSE.** `GET /result/{id}` sets `text/event-stream`. If a
-   cached result already exists it is emitted immediately and the stream closes.
-   Otherwise the handler `SUBSCRIBE`s to `result:{id}`, sends a `subscribed`
-   keepalive event, and forwards the result as a single SSE `data:` event when
-   the worker publishes, then closes. The cache-first path means a client that
-   reconnects after the job finished still gets the answer (within the 15 min
-   TTL) instead of hanging on a channel that already fired.
+6. **Deliver over SSE.** `GET /result/{id}` subscribes to `result:{id}` and only
+   then looks for a cached result, so a job that finishes in between is not
+   missed. A cached result is sent at once; otherwise the handler sends a
+   `subscribed` event, a comment every 15 s to keep the connection open, and the
+   result when the worker publishes it. An unknown job gets a `404`.
 
 Job status and full history can also be polled synchronously: `GET /jobs/{id}`
 returns the current `JobRecord` from Redis, and `GET /dashboard/jobs` returns
@@ -174,17 +173,18 @@ The container is created from the language's image with `Cmd = ["sh", "-c",
   reach the internet, internal services, or the metadata endpoint.
 
 - **Memory limit.** `Resources.Memory` is set from the per-language `memory_mb`
-  (default 128 MB) or `DOCKER_MEMORY_LIMIT`. `OomKillDisable` is explicitly
+  or `DOCKER_MEMORY_LIMIT`, with swap turned off so the limit is the real limit.
+  `OomKillDisable` is explicitly
   `false`, so the kernel OOM-kills a process that exceeds the cgroup limit.
 
 - **CPU quota.** `CPUPeriod` / `CPUQuota` (defaults 100000 / 50000 → ~0.5 CPU)
   cap CPU time via the CFS bandwidth controller. Compute-bound code is throttled,
   not allowed to monopolize a core.
 
-- **Wall-clock timeout.** The worker calls `sandbox.Run` with a context whose
-  deadline is the job timeout. On `ctx.Done()` the sandbox issues
-  `ContainerStop` with timeout 0 (immediate kill) and returns a result with
-  `Timeout: true`. This is the backstop for code that neither exits nor trips a
+- **Wall-clock timeout.** The sandbox starts a timer when the program starts, so
+  image pulls and container setup do not use up the job's time. When it fires,
+  the container is killed and the result has `Timeout: true` along with any
+  output printed so far. This is the backstop for code that neither exits nor trips a
   resource limit (e.g. `sleep`, a blocking read, a busy loop under the CPU cap).
 
 - **OOM detection.** After the container exits, `ContainerInspect` is read and
@@ -227,9 +227,9 @@ The container is created from the language's image with `Cmd = ["sh", "-c",
 
 Source is delivered into the container as an in-memory tar archive extracted to
 `/app`: a single `code` string is written as the language's `filename`, and any
-entries in the `files` map are written alongside it. If `stdin` is provided it is
-written to the attached stdin stream and the write side is then closed
-(`CloseWrite`) so programs reading to EOF terminate.
+entries in the `files` map are written alongside it; names that leave the job
+directory are refused. `stdin` is written to the attached stream and the write
+side is then closed, even when it is empty, so programs reading to EOF terminate.
 
 ---
 
@@ -266,7 +266,7 @@ container; everything inside it is attacker-controlled. Controls marked
 | **Filesystem escape / host tampering** | Namespaced mount view; per-run container force-removed; `CapDrop: ["ALL"]` + `no-new-privileges` *(hardening)*; optional read-only rootfs + size-bounded `/tmp` tmpfs *(hardening)*. | Read-only rootfs is off by default (compiled languages write to `/app`); with a writable rootfs a job can fill the container layer up to disk/tmpfs limits, though it is discarded at exit. |
 | **CPU / memory exhaustion (host DoS)** | Per-run cgroup memory limit with kernel OOM-kill (`OomKillDisable=false`); `CPUPeriod`/`CPUQuota` bandwidth cap; `MAX_WORKERS` bounds concurrent containers per worker. | Aggregate load across many concurrent jobs can still pressure the host; size `MAX_WORKERS` and worker replicas to host capacity. |
 | **Privilege escalation** | `CapDrop: ["ALL"]` drops all capabilities; `SecurityOpt: ["no-new-privileges"]` blocks setuid re-escalation *(hardening)*; optional gVisor (`runsc`) interposes a user-space kernel. | A host-**kernel** 0-day (container escape) remains the dominant risk under default runc — the shared-kernel caveat. gVisor mitigates but does not eliminate it and adds its own (smaller) attack surface. |
-| **Long-running / hung job** | Context-deadline wall-clock timeout → immediate `ContainerStop`; timeout returned as a distinct `timeout` outcome. | Timeout is enforced by the worker; a stuck Docker daemon or `ContainerStop` failure could delay reclamation (see §6). |
+| **Long-running / hung job** | Wall-clock timer → immediate kill; timeout returned as a distinct `timeout` outcome. | Timeout is enforced by the worker; a stuck Docker daemon or failed kill could delay reclamation (see §6). |
 
 ### Honest residual risks
 
@@ -304,6 +304,10 @@ container; everything inside it is attacker-controlled. Controls marked
 - **Redis as a shared dependency.** The queue, result cache, and pub/sub all sit
   on Redis. It is the coordination hub and a single point of failure for the
   whole system; it must be sized and made highly available for the target load.
+- **A crashed worker loses its running job.** A job leaves the queue when a
+  worker takes it, so a crash mid-run drops it and the record stays `running`.
+- **No disk quota.** A job can fill the container's writable layer until it is
+  removed.
 - **In-process rate limiter.** The per-IP fixed-window limiter is per API
   replica (in-memory `sync.Map`), so the effective global limit scales with
   replica count rather than being a true cluster-wide cap.

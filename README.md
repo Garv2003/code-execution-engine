@@ -1,12 +1,14 @@
 # code-execution-engine
 
+[![CI](https://github.com/Garv2003/code-execution-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Garv2003/code-execution-engine/actions/workflows/ci.yml)
+
 A self-hostable service that runs untrusted source code inside disposable Docker containers and returns the program's output. Clients submit a code snippet (or a set of files) plus optional stdin over HTTP; the API enqueues the job, a pool of workers executes it in an isolated, resource-capped, network-less container, and the result is streamed back to the client over Server-Sent Events. It is built around a Redis-backed job queue so the HTTP API and the executors can be scaled and run as separate processes.
 
 See [DESIGN.md](DESIGN.md) for the architecture, sandbox isolation model, and threat model. For throughput/latency load testing, see [bench/README.md](bench/README.md).
 
 ## Features
 
-- **Multi-language execution** driven by a JSON config file. The bundled `languages.json` defines 20 runtimes: python, golang, c, cpp, javascript, node, typescript (deno), java, rust, ruby, php, bash, perl, lua, dart, julia, r, elixir, erlang, clojure, haskell. Each entry specifies the Docker image, source filename, optional compile command, run command, per-language timeout, memory limit, and a health-check command.
+- **Multi-language execution** driven by a JSON config file. The bundled `languages.json` defines 20 runtimes: python, golang, c, cpp, javascript, typescript (deno), java, rust, ruby, php, bash, perl, lua, dart, julia, r, elixir, erlang, clojure, haskell. Each entry specifies the Docker image, source filename, optional compile command, run command, per-language timeout, memory limit, and a health-check command.
 - **Container isolation per run.** Every job runs in a fresh container that is force-removed afterward. Containers run with `NetworkMode: none` (no network access), a memory limit, and CPU quota/period limits.
 - **Resource controls & signals.** Enforced wall-clock timeout (via context deadline + `ContainerStop`), memory limit, CPU throttling, and OOM detection read from container inspect state. The result reports stdout, stderr, exit code, wall time, peak memory (sampled from the container stats stream), and `timeout`/`oom` flags.
 - **stdin and multi-file support.** A request may include a single `code` string and/or a `files` map (filename → contents); all are written into `/app` inside the container via a tar archive, and `stdin` is piped to the process.
@@ -41,8 +43,9 @@ Worker pool  ──►  BRPop "cee:job_queue" (blocking)
                      • PUBLISH "result:{id}" with the result JSON
 
 GET /result/{id} ─► ResultHandler (SSE)
+                     • SUBSCRIBE "result:{id}" first, so no result is missed
                      • if "cee:result:{id}" exists → emit once, close
-                     • else SUBSCRIBE "result:{id}", emit on first message
+                     • else emit on first message (404 for an unknown job)
 ```
 
 ### Sandbox execution (`internal/sandbox/docker.go`)
@@ -128,10 +131,11 @@ docker compose up --build
 | `PORT` | `8080` | API listen port |
 | `APP_MODE` | `both` | `api`, `worker`, or `both` |
 | `MAX_WORKERS` | `10` | Worker goroutines |
+| `MAX_QUEUED_JOBS` | `1000` | Waiting jobs allowed before `/submit` answers `429` |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection |
 | `DATABASE_URL` | _(empty)_ | Postgres DSN; enables history + dashboard |
 | `LANGUAGES_CONFIG` | `languages.json` | Path to language definitions |
-| `DOCKER_TIMEOUT_MS` | `5000` | Default execution timeout |
+| `DOCKER_TIMEOUT_MS` | `5000` | Execution timeout for languages without their own `timeout_ms` |
 | `DOCKER_MEMORY_LIMIT` | `128m` | Container memory cap |
 | `DOCKER_CPU_PERIOD` | `100000` | Docker CPU period for quota enforcement |
 | `DOCKER_CPU_QUOTA` | `50000` | CPU quota (50000/100000 = 0.5 core per container) |
@@ -203,19 +207,19 @@ Setup (on the Docker host, not in this repo):
 
 **Why a different exec model.** The default path bakes the code into a container whose `Cmd` runs it immediately, so that container can never be reused. A warm container is instead started with an idle `sleep` entrypoint, and the job's code is copied in and run via `docker exec` (`ContainerExecCreate` + `ContainerExecAttach`). All hardening is preserved on pooled containers (no network, cap-drop ALL, `no-new-privileges`, memory/CPU/PID limits, optional readonly rootfs + tmpfs), and the same bounded-output, stdin, timeout, and memory-stats handling applies.
 
-**Isolation trade-off.** Each pooled container runs **exactly one job** and is then destroyed, with a background refill creating its replacement — so a job never inherits another job's residue and isolation is effectively equivalent to create-per-run. The residual differences vs. the default path: the container was started (idle) before the job existed, code runs as a `docker exec` child rather than PID 1 (subtly different signal/reaping), and memory/OOM stats are read from the whole container (the idle `sleep` is negligible). Because the default create-per-run path is the most pristine, **the pool stays off by default.**
+**Isolation trade-off.** Each pooled container runs **exactly one job** and is then destroyed, with a background refill creating its replacement — so a job never inherits another job's residue and isolation is effectively equivalent to create-per-run. The residual differences vs. the default path: the container was started (idle) before the job existed, code runs as a `docker exec` child rather than PID 1 (subtly different signal/reaping), and memory use is read from the whole container (the idle `sleep` is negligible), and an out-of-memory kill is recognised by exit code 137. Because the default create-per-run path is the most pristine, **the pool stays off by default.**
 
-> **Not validated against live Docker.** This path is compile-validated only in this repo. Exercise it end-to-end (create/exec/stats/timeout/OOM/clean shutdown) against a real daemon before enabling anywhere it matters.
+CI runs the isolation and limit tests through the pool as well as the default path.
 
 ---
 
 ## Design Decisions
 
-### 1. Buffered channels for backpressure over unbounded goroutines
+### 1. A bounded queue and a fixed pool of workers
 
-Spawning one goroutine per submission is simple but collapses under load — goroutine count grows with request volume, and each goroutine holds memory and a Docker client handle.
-
-The worker pool with a fixed-size buffered channel inverts this: the pool size is a tunable constant, and the channel provides natural backpressure. When the channel is full, the server returns HTTP 429 immediately instead of silently queuing work it cannot service. This makes load behavior predictable and debuggable.
+Starting one container per request is simple but collapses under load. Instead, `MAX_WORKERS` goroutines each run one
+job at a time, and waiting jobs sit in a Redis list. Once `MAX_QUEUED_JOBS` are waiting, `POST /submit` answers `429`
+with `Retry-After` rather than accepting work it cannot start soon.
 
 ### 2. Ephemeral containers over persistent runtimes
 
@@ -244,7 +248,7 @@ curl -N http://localhost:8080/result/<uuid>
 # → data: {"id":"...","stdout":"hello\n","stderr":"","exit_code":0,"time_used":...,"memory_used_bytes":...,"timeout":false,"oom":false}
 ```
 
-The effective timeout is the smaller of the requested `timeout_ms` and the per-language cap in `languages.json`. When `API_KEYS` is set, pass the key via the `X-API-Key` header or `?api_key=` query parameter (the `/health` and `/playground` paths remain public).
+The effective timeout is the smaller of the requested `timeout_ms` and the per-language cap in `languages.json`. It counts from when the program starts, including any compile step, and a timed-out job still returns what it printed. When `API_KEYS` is set, pass the key via the `X-API-Key` header or `?api_key=` query parameter (the `/health` and `/playground` paths remain public).
 
 ## Project structure
 

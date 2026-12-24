@@ -62,7 +62,7 @@ var echoPrograms = map[string]string{
 	"cpp":        "#include <iostream>\nint main() { std::string s; std::cin >> s; std::cout << \"got \" << s << std::endl; }",
 	"c":          "#include <stdio.h>\nint main(void) { char s[99]; scanf(\"%98s\", s); printf(\"got %s\\n\", s); return 0; }",
 	"javascript": `console.log("got " + require("fs").readFileSync(0, "utf8").trim())`,
-	"typescript": `const s: string = prompt("") ?? ""; console.log("got " + s);`,
+	"typescript": `const s: string = await new Response(Deno.stdin.readable).text(); console.log("got " + s.trim());`,
 	"java":       "public class Solution { public static void main(String[] a) { System.out.println(\"got \" + new java.util.Scanner(System.in).next()); } }",
 	"rust":       "fn main() { let mut s = String::new(); std::io::stdin().read_line(&mut s).unwrap(); println!(\"got {}\", s.trim()); }",
 	"ruby":       `puts "got " + gets.strip`,

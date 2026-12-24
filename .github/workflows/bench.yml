@@ -1,0 +1,44 @@
+name: Benchmark
+on:
+  push:
+    branches: [main, dev]
+    paths: ["bench/**", ".github/workflows/bench.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go build -o server ./cmd/server && go build -o loadgen ./bench
+      - run: docker run -d -p 127.0.0.1:6379:6379 redis:alpine && docker pull -q python:3.10-slim
+      - name: Machine
+        run: lscpu | grep 'Model name'; nproc; free -g | sed -n 2p; docker version --format '{{.Server.Version}}'
+      - name: Python, a new container per run and then the warm pool
+        env:
+          RATE_LIMIT_RPM: "0"
+          PRE_PULL_LANGUAGES: python
+        run: |
+          measure() { # label, workers, concurrency, requests
+            MAX_WORKERS=$2 ./server > server.log 2>&1 &
+            pid=$!
+            sleep 8
+            echo "RESULT $1 workers=$2 clients=$3"
+            ./loadgen -url http://127.0.0.1:8080 -concurrency "$3" -requests "$4" | sed 's/^/RESULT   /'
+            kill $pid; wait $pid || true
+          }
+          measure fresh 4 1 40
+          measure fresh 4 4 120
+          measure fresh 10 10 200
+          measure fresh 10 50 300
+          measure fresh 10 500 1000
+          export WARM_POOL_ENABLED=true WARM_POOL_SIZE=10
+          measure warm 4 1 40
+          measure warm 10 10 200

@@ -37,16 +37,14 @@ import (
 //   - the container was started (idle) before the job existed, and the code
 //     runs as a `docker exec` child rather than as PID 1 (subtly different
 //     signal/reaping semantics);
-//   - memory-stats and OOM flags are read from the whole container (the idle
-//     `sleep` process is negligible but not zero).
+//   - memory use is read from the whole container (the idle `sleep` process is
+//     negligible but not zero), and an out-of-memory kill is recognised by its
+//     exit code.
 //
 // Because the default path gives the most pristine per-run isolation, the pool
 // stays OFF by default and behind WARM_POOL_ENABLED.
 //
-// NOTE: This path has NOT been exercised against a live Docker daemon in this
-// change — it is compile-validated only. It MUST be validated end-to-end with
-// a real daemon (create/exec/stats/timeout/OOM/shutdown) before enabling in
-// any environment that matters.
+// CI runs the live tests through this path as well as the default one.
 type warmPool struct {
 	s    *DockerSandbox
 	size int
@@ -54,6 +52,8 @@ type warmPool struct {
 	mu     sync.Mutex
 	pools  map[string]chan string // language -> buffered channel of idle container IDs
 	closed bool
+	// refills counts running refills, so Close can wait for them.
+	refills sync.WaitGroup
 }
 
 func newWarmPool(s *DockerSandbox, size int) *warmPool {
@@ -99,6 +99,14 @@ func (p *warmPool) refill(ctx context.Context, lang string, spec LanguageSpec) {
 	if !ok {
 		return
 	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return
+	}
+	p.refills.Add(1)
+	p.mu.Unlock()
+	defer p.refills.Done()
 	for {
 		p.mu.Lock()
 		closed := p.closed
@@ -195,6 +203,9 @@ func (p *warmPool) Close() {
 	pools := p.pools
 	p.pools = make(map[string]chan string)
 	p.mu.Unlock()
+
+	// A refill may still be creating a container that would be left behind.
+	p.refills.Wait()
 
 	for _, ch := range pools {
 		for {
@@ -308,12 +319,10 @@ func (s *DockerSandbox) runPooled(ctx context.Context, job *models.Job, spec Lan
 		return nil, err
 	}
 
-	// OOM is read from the container: an over-limit exec child trips the
-	// container cgroup's OOM killer.
-	isOom := false
-	if inspect, inspectErr := s.cli.ContainerInspect(ctx, containerID); inspectErr == nil {
-		isOom = inspect.State.OOMKilled
-	}
+	// Docker only flags an out-of-memory kill when the container itself exits,
+	// and here it is still running. 137 means SIGKILL, which nothing but the
+	// kernel sends at this point, unless the program kills itself.
+	isOom := execInspect.ExitCode == 137
 
 	return &models.ExecutionResult{
 		ID:              job.ID,

@@ -13,8 +13,8 @@
     "filename": "main.go",
     "compile_command": "",
     "run_command": "go run /app/main.go",
-    "timeout_ms": 5000,
-    "memory_mb": 128,
+    "timeout_ms": 20000,
+    "memory_mb": 512,
     "health_check_command": "go version"
   },
   "cpp": {
@@ -156,7 +156,7 @@
     "image": "erlang:27-alpine",
     "filename": "solution.erl",
     "compile_command": "erlc -o /app /app/solution.erl",
-    "run_command": "erl -noshell -pa /app -s solution main -s init stop",
+    "run_command": "erl -noshell -pa /app -eval 'solution:main(), init:stop().'",
     "timeout_ms": 5000,
     "memory_mb": 128,
     "health_check_command": "erl -eval 'erlang:display(erlang:system_info(otp_release)), halt().'  -noshell"
