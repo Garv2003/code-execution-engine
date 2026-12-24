@@ -39,7 +39,7 @@ func main() {
 
 	slog.Info("Starting runtime health verification...")
 	ctx := context.Background()
-	
+
 	if err := dockerSandbox.VerifyRuntimes(ctx); err != nil {
 		slog.Error("Verify failed", "error", err)
 		os.Exit(1)

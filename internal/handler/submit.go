@@ -3,7 +3,9 @@ package handler
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -17,13 +19,21 @@ type SubmitHandler struct {
 	redisClient *pushsub.RedisClient
 	pgDB        *db.PostgresDB
 	languages   map[string]sandbox.LanguageSpec
+	maxQueued   int
+	// defaultTimeout applies to languages without a limit of their own.
+	defaultTimeout time.Duration
 }
 
-func NewSubmitHandler(rc *pushsub.RedisClient, pgDB *db.PostgresDB, languages map[string]sandbox.LanguageSpec) SubmitHandler {
+// maxRequestBytes bounds a submission, which is stored in Redis while queued.
+const maxRequestBytes = 1 << 20
+
+func NewSubmitHandler(rc *pushsub.RedisClient, pgDB *db.PostgresDB, languages map[string]sandbox.LanguageSpec, maxQueued int, defaultTimeout time.Duration) SubmitHandler {
 	return SubmitHandler{
-		redisClient: rc,
-		pgDB:        pgDB,
-		languages:   languages,
+		redisClient:    rc,
+		pgDB:           pgDB,
+		languages:      languages,
+		maxQueued:      maxQueued,
+		defaultTimeout: defaultTimeout,
 	}
 }
 
@@ -39,7 +49,13 @@ func (sh *SubmitHandler) Submit(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	var req submitRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = w.Write([]byte(`{"error":"Submission is too large"}`))
+			return
+		}
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"Invalid request payload"}`))
 		return
@@ -58,15 +74,22 @@ func (sh *SubmitHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	timeout := 5 * time.Second
-	if req.TimeoutMS > 0 {
-		timeout = time.Duration(req.TimeoutMS) * time.Millisecond
-	}
+	limit := sh.defaultTimeout
 	if spec.TimeoutMS > 0 {
-		maxTimeout := time.Duration(spec.TimeoutMS) * time.Millisecond
-		if timeout == 0 || timeout > maxTimeout {
-			timeout = maxTimeout
-		}
+		limit = time.Duration(spec.TimeoutMS) * time.Millisecond
+	}
+	timeout := limit
+	if requested := time.Duration(req.TimeoutMS) * time.Millisecond; requested > 0 {
+		timeout = min(requested, limit)
+	}
+
+	// Turn work away while the queue is full instead of accepting jobs that
+	// would wait too long. Concurrent requests can overshoot slightly.
+	if queued, err := sh.redisClient.JobQueueLength(r.Context()); err == nil && queued >= int64(sh.maxQueued) {
+		w.Header().Set("Retry-After", "5")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"Queue is full, try again shortly"}`))
+		return
 	}
 
 	jobID := generateUUID()
@@ -97,7 +120,7 @@ func (sh *SubmitHandler) Submit(w http.ResponseWriter, r *http.Request) {
 
 	if sh.pgDB != nil {
 		if err := sh.pgDB.UpsertJobRecord(r.Context(), record); err != nil {
-			// Non-fatal if we can't save to pg but saved to redis, though we should log
+			slog.Warn("Failed to save job history", "job_id", jobID, "error", err)
 		}
 	}
 

@@ -1,0 +1,46 @@
+name: CI
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: docker build -f docker/Dockerfile .
+  # Runs real code in real containers.
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: docker run -d -p 127.0.0.1:6379:6379 redis:alpine
+      - run: jq -r '.[].image' languages.json | sort -u | xargs -P 4 -n 1 docker pull -q
+      - name: Every language, isolation and limits
+        run: CEE_LIVE=1 go test -count=1 -v -run Live ./internal/sandbox
+      - name: The same through the warm pool
+        if: always()
+        run: CEE_LIVE=1 CEE_LANGS=python,golang,java WARM_POOL_ENABLED=true WARM_POOL_SIZE=1 go test -count=1 -v -run Live ./internal/sandbox
+      - name: HTTP to result
+        if: always()
+        run: CEE_LIVE=1 go test -count=1 -v -run Live ./internal/handler
+      - name: No container is left behind
+        if: always()
+        run: docker ps -a --filter name=cee- --format '{{.Names}} {{.Status}}' | tee /dev/stderr | wc -l | grep -qx 0

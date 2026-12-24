@@ -104,6 +104,8 @@ func (s *nativeSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 	}
 	defer cleanupCgroup()
 
+	ctx, cancel := context.WithTimeout(ctx, job.Timeout)
+	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", execCmd)
 	cmd.Dir = jobDir
 	cmd.Env = []string{"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=" + jobDir}

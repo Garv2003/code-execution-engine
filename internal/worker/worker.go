@@ -14,6 +14,10 @@ import (
 	"github.com/garv2003/code-execution-engine/internal/sandbox"
 )
 
+// setupGrace is the time allowed on top of a job's own timeout for pulling its
+// image and creating its container.
+const setupGrace = 2 * time.Minute
+
 type WorkerPool struct {
 	redisClient *pushsub.RedisClient
 	sandbox     sandbox.Sandbox
@@ -75,11 +79,16 @@ func (wp *WorkerPool) worker(workerID int) {
 			slog.Debug("Worker shutting down", "worker_id", workerID)
 			return
 		default:
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			job, err := wp.redisClient.PopJob(ctx)
-			cancel()
-
+			job, err := wp.redisClient.PopJob(context.Background())
 			if err != nil {
+				slog.Error("Failed to read the job queue", "worker_id", workerID, "error", err)
+				select {
+				case <-wp.shutdown:
+				case <-time.After(time.Second):
+				}
+				continue
+			}
+			if job == nil {
 				continue
 			}
 
@@ -95,7 +104,7 @@ func (wp *WorkerPool) worker(workerID int) {
 				}
 			}
 
-			runCtx, runCancel := context.WithTimeout(context.Background(), job.Timeout)
+			runCtx, runCancel := context.WithTimeout(context.Background(), job.Timeout+setupGrace)
 			runStart := time.Now()
 			result, err := wp.sandbox.Run(runCtx, job)
 			metrics.JobExecutionSeconds.Observe(time.Since(runStart).Seconds())

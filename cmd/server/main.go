@@ -123,7 +123,7 @@ func main() {
 	var srv *http.Server
 
 	if mode == "api" || mode == "both" {
-		submitHandler := handler.NewSubmitHandler(redisClient, pgDB, langConfig)
+		submitHandler := handler.NewSubmitHandler(redisClient, pgDB, langConfig, cfg.MaxQueued, time.Duration(cfg.DockerTimeoutMS)*time.Millisecond)
 		resultHandler := handler.NewResultHandler(redisClient)
 		healthHandler := handler.NewHealthHandler()
 		jobHandler := handler.NewJobHandler(redisClient)

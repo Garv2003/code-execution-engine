@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -38,6 +39,7 @@ import (
 //     signal/reaping semantics);
 //   - memory-stats and OOM flags are read from the whole container (the idle
 //     `sleep` process is negligible but not zero).
+//
 // Because the default path gives the most pristine per-run isolation, the pool
 // stays OFF by default and behind WARM_POOL_ENABLED.
 //
@@ -131,8 +133,10 @@ func (p *warmPool) create(ctx context.Context, lang string, spec LanguageSpec) (
 		WorkingDir: "/app",
 	}
 
-	resp, err := p.s.cli.ContainerCreate(ctx, containerConfig, p.s.buildHostConfig(spec), nil, nil, "")
+	name := containerName("warm-" + rand.Text())
+	resp, err := p.s.cli.ContainerCreate(ctx, containerConfig, p.s.buildHostConfig(spec), nil, nil, name)
 	if err != nil {
+		p.destroy(name)
 		return "", err
 	}
 	if err := p.s.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
@@ -225,7 +229,7 @@ func (s *DockerSandbox) runPooled(ctx context.Context, job *models.Job, spec Lan
 
 	execCfg := container.ExecOptions{
 		Cmd:          []string{"sh", "-c", executionCmd},
-		AttachStdin:  job.Stdin != "",
+		AttachStdin:  true,
 		AttachStdout: true,
 		AttachStderr: true,
 		WorkingDir:   "/app",
@@ -274,26 +278,26 @@ func (s *DockerSandbox) runPooled(ctx context.Context, job *models.Job, spec Lan
 	stderrBuf := newCappedBuffer(int(s.cfg.MaxOutputBytes))
 	outputDone := make(chan error, 1)
 
-	if job.Stdin != "" {
-		go func() {
-			_, _ = io.WriteString(attachResp.Conn, job.Stdin)
-			attachResp.CloseWrite()
-		}()
-	}
+	go func() {
+		_, _ = io.WriteString(attachResp.Conn, job.Stdin)
+		_ = attachResp.CloseWrite()
+	}()
 
 	go func() {
 		_, copyErr := stdcopy.StdCopy(stdoutBuf, stderrBuf, attachResp.Reader)
 		outputDone <- copyErr
 	}()
 
+	timer := time.NewTimer(job.Timeout)
+	defer timer.Stop()
+
 	select {
 	case <-ctx.Done():
-		// Timeout/cancel: the deferred release force-removes the container,
-		// which kills the exec process along with it.
-		return &models.ExecutionResult{
-			ID:      job.ID,
-			Timeout: true,
-		}, nil
+		return nil, ctx.Err()
+	case <-timer.C:
+		_ = s.cli.ContainerKill(context.Background(), containerID, "KILL")
+		waitBriefly(outputDone)
+		return timeoutResult(job, stdoutBuf, stderrBuf, time.Since(startTime)), nil
 	case <-outputDone:
 	}
 	statsCancel()
@@ -320,6 +324,6 @@ func (s *DockerSandbox) runPooled(ctx context.Context, job *models.Job, spec Lan
 		OOM:             isOom,
 		Timeout:         false,
 		MemoryUsed:      int64(maxMemory.Load()),
-		OutputTruncated: stdoutBuf.truncated || stderrBuf.truncated,
+		OutputTruncated: stdoutBuf.Truncated() || stderrBuf.Truncated(),
 	}, nil
 }

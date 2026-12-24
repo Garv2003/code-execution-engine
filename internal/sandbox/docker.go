@@ -230,7 +230,9 @@ func (s *DockerSandbox) buildHostConfig(spec LanguageSpec) *container.HostConfig
 
 	hostConfig := &container.HostConfig{
 		Resources: container.Resources{
-			Memory:         memoryLimit,
+			Memory: memoryLimit,
+			// Without this Docker allows the same amount again as swap.
+			MemorySwap:     memoryLimit,
 			CPUPeriod:      s.cfg.DockerCPUPeriod,
 			CPUQuota:       s.cfg.DockerCPUQuota,
 			PidsLimit:      int64Ptr(s.cfg.DockerPidsLimit),
@@ -286,8 +288,11 @@ func (s *DockerSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 
 	hostConfig := s.buildHostConfig(spec)
 
-	resp, err := s.cli.ContainerCreate(ctx, containerConfig, hostConfig, nil, nil, "")
+	name := containerName(job.ID)
+	resp, err := s.cli.ContainerCreate(ctx, containerConfig, hostConfig, nil, nil, name)
 	if err != nil {
+		// Docker may have created it after we stopped waiting.
+		_ = s.cli.ContainerRemove(context.Background(), name, container.RemoveOptions{Force: true})
 		return nil, err
 	}
 	containerID := resp.ID
@@ -347,12 +352,11 @@ func (s *DockerSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 	stderrBuf := newCappedBuffer(int(s.cfg.MaxOutputBytes))
 	outputDone := make(chan error, 1)
 
-	if job.Stdin != "" {
-		go func() {
-			_, _ = io.WriteString(attachResp.Conn, job.Stdin)
-			attachResp.CloseWrite()
-		}()
-	}
+	// Always close stdin, or a program that reads it waits until the timeout.
+	go func() {
+		_, _ = io.WriteString(attachResp.Conn, job.Stdin)
+		_ = attachResp.CloseWrite()
+	}()
 
 	go func() {
 		_, err := stdcopy.StdCopy(stdoutBuf, stderrBuf, attachResp.Reader)
@@ -361,24 +365,18 @@ func (s *DockerSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 
 	statusCh, errCh := s.cli.ContainerWait(ctx, containerID, container.WaitConditionNotRunning)
 
-	var waitErr error
+	timer := time.NewTimer(job.Timeout)
+	defer timer.Stop()
+
 	var waitStatus container.WaitResponse
-
 	select {
-	case <-ctx.Done():
-		_ = s.cli.ContainerStop(context.Background(), containerID, container.StopOptions{Timeout: intPtr(0)})
-		return &models.ExecutionResult{
-			ID:      job.ID,
-			Timeout: true,
-		}, nil
+	case <-timer.C:
+		_ = s.cli.ContainerKill(context.Background(), containerID, "KILL")
+		waitBriefly(outputDone)
+		return timeoutResult(job, stdoutBuf, stderrBuf, time.Since(startTime)), nil
 	case err := <-errCh:
-		waitErr = err
-	case status := <-statusCh:
-		waitStatus = status
-	}
-
-	if waitErr != nil {
-		return nil, waitErr
+		return nil, err
+	case waitStatus = <-statusCh:
 	}
 
 	<-outputDone
@@ -400,15 +398,40 @@ func (s *DockerSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 		OOM:             isOom,
 		Timeout:         false,
 		MemoryUsed:      int64(maxMemory.Load()),
-		OutputTruncated: stdoutBuf.truncated || stderrBuf.truncated,
+		OutputTruncated: stdoutBuf.Truncated() || stderrBuf.Truncated(),
 	}, nil
 }
 
+func containerName(id string) string { return "cee-" + id }
+
+// timeoutResult keeps whatever the program printed before it was stopped.
+func timeoutResult(job *models.Job, stdout, stderr *cappedBuffer, elapsed time.Duration) *models.ExecutionResult {
+	return &models.ExecutionResult{
+		ID:              job.ID,
+		Stdout:          stdout.String(),
+		Stderr:          stderr.String(),
+		ExitCode:        -1,
+		TimeUsed:        elapsed,
+		Timeout:         true,
+		OutputTruncated: stdout.Truncated() || stderr.Truncated(),
+	}
+}
+
+// waitBriefly lets the last output of a killed program arrive.
+func waitBriefly(done <-chan error) {
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+}
+
 func boolPtr(b bool) *bool    { return &b }
-func intPtr(i int) *int       { return &i }
 func int64Ptr(i int64) *int64 { return &i }
 
+// cappedBuffer keeps the first limit bytes and drops the rest. It is locked
+// because a timed-out job reads it while output may still be arriving.
 type cappedBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
@@ -419,20 +442,28 @@ func newCappedBuffer(limit int) *cappedBuffer {
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
-	remaining := c.limit - c.buf.Len()
-	if remaining <= 0 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if remaining := c.limit - c.buf.Len(); len(p) > remaining {
 		c.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
 		c.buf.Write(p[:remaining])
-		c.truncated = true
-		return len(p), nil
+	} else {
+		c.buf.Write(p)
 	}
-	return c.buf.Write(p)
+	return len(p), nil
 }
 
-func (c *cappedBuffer) String() string { return c.buf.String() }
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func (c *cappedBuffer) Truncated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.truncated
+}
 
 func (s *DockerSandbox) ensureImage(ctx context.Context, language string, imageName string) error {
 	if s.isVerified(imageName) {
@@ -466,13 +497,7 @@ func (s *DockerSandbox) runHealthCheck(ctx context.Context, language string, spe
 		WorkingDir: "/app",
 	}
 
-	resp, err := s.cli.ContainerCreate(ctx, containerConfig, &container.HostConfig{
-		NetworkMode: "none",
-		Resources: container.Resources{
-			Memory:   32 * 1024 * 1024,
-			NanoCPUs: 100000000,
-		},
-	}, nil, nil, "")
+	resp, err := s.cli.ContainerCreate(ctx, containerConfig, s.buildHostConfig(spec), nil, nil, "")
 	if err != nil {
 		return err
 	}

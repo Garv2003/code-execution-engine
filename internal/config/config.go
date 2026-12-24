@@ -9,20 +9,21 @@ import (
 )
 
 type Config struct {
-	Port               string
-	MaxWorkers         int
-	DockerTimeoutMS    int
-	RedisURL           string
-	LanguageConfig     string
-	PlaygroundEnabled  bool
-	PlaygroundDir      string
-	PrePullImages      bool
-	PrePullLanguages   []string
-	RateLimitRPM       int
-	APIKeys            []string
-	CORSAllowedOrigins []string
-	CORSAllowedMethods []string
-	CORSAllowedHeaders []string
+	Port                 string
+	MaxWorkers           int
+	MaxQueued            int
+	DockerTimeoutMS      int
+	RedisURL             string
+	LanguageConfig       string
+	PlaygroundEnabled    bool
+	PlaygroundDir        string
+	PrePullImages        bool
+	PrePullLanguages     []string
+	RateLimitRPM         int
+	APIKeys              []string
+	CORSAllowedOrigins   []string
+	CORSAllowedMethods   []string
+	CORSAllowedHeaders   []string
 	DockerMemoryLimit    string
 	DockerCPUPeriod      int64
 	DockerCPUQuota       int64
@@ -47,6 +48,11 @@ func Load() (*Config, error) {
 	maxWorkers, err := getEnvInt("MAX_WORKERS", 10)
 	if err != nil {
 		return nil, fmt.Errorf("invalid MAX_WORKERS: %w", err)
+	}
+
+	maxQueued, err := getEnvInt("MAX_QUEUED_JOBS", 1000)
+	if err != nil {
+		return nil, fmt.Errorf("invalid MAX_QUEUED_JOBS: %w", err)
 	}
 
 	rateLimitRPM, err := getEnvInt("RATE_LIMIT_RPM", 60)
@@ -90,20 +96,21 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		Port:               port,
-		MaxWorkers:         maxWorkers,
-		DockerTimeoutMS:    dockerTimeout,
-		RedisURL:           redisURL,
-		LanguageConfig:     languageConfig,
-		PlaygroundEnabled:  getEnvBool("PLAYGROUND_ENABLED", true),
-		PlaygroundDir:      playgroundDir,
-		PrePullImages:      getEnvBool("PRE_PULL_IMAGES", true),
-		PrePullLanguages:   getEnvCSV("PRE_PULL_LANGUAGES", ""),
-		RateLimitRPM:       rateLimitRPM,
-		APIKeys:            getEnvCSV("API_KEYS", ""),
-		CORSAllowedOrigins: getEnvCSV("CORS_ALLOWED_ORIGINS", "*"),
-		CORSAllowedMethods: getEnvCSV("CORS_ALLOWED_METHODS", "GET,POST,OPTIONS"),
-		CORSAllowedHeaders: getEnvCSV("CORS_ALLOWED_HEADERS", "Content-Type,Authorization"),
+		Port:                 port,
+		MaxWorkers:           maxWorkers,
+		MaxQueued:            maxQueued,
+		DockerTimeoutMS:      dockerTimeout,
+		RedisURL:             redisURL,
+		LanguageConfig:       languageConfig,
+		PlaygroundEnabled:    getEnvBool("PLAYGROUND_ENABLED", true),
+		PlaygroundDir:        playgroundDir,
+		PrePullImages:        getEnvBool("PRE_PULL_IMAGES", true),
+		PrePullLanguages:     getEnvCSV("PRE_PULL_LANGUAGES", ""),
+		RateLimitRPM:         rateLimitRPM,
+		APIKeys:              getEnvCSV("API_KEYS", ""),
+		CORSAllowedOrigins:   getEnvCSV("CORS_ALLOWED_ORIGINS", "*"),
+		CORSAllowedMethods:   getEnvCSV("CORS_ALLOWED_METHODS", "GET,POST,OPTIONS"),
+		CORSAllowedHeaders:   getEnvCSV("CORS_ALLOWED_HEADERS", "Content-Type,Authorization"),
 		DockerMemoryLimit:    dockerMemLimit,
 		DockerCPUPeriod:      dockerCPUPeriod,
 		DockerCPUQuota:       dockerCPUQuota,
@@ -128,6 +135,9 @@ func Load() (*Config, error) {
 func (c *Config) Validate() error {
 	if c.MaxWorkers <= 0 {
 		return errors.New("MAX_WORKERS must be greater than 0")
+	}
+	if c.MaxQueued <= 0 {
+		return errors.New("MAX_QUEUED_JOBS must be greater than 0")
 	}
 	if c.DockerTimeoutMS <= 0 {
 		return errors.New("DOCKER_TIMEOUT_MS must be greater than 0")

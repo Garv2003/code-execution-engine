@@ -17,8 +17,8 @@ func TestLoadLanguageConfig_Valid(t *testing.T) {
 
 	config := sandbox.LanguageConfig{
 		"python": {
-			Image:    "python:3.10-slim",
-			Filename: "solution.py",
+			Image:      "python:3.10-slim",
+			Filename:   "solution.py",
 			RunCommand: "python3 /app/solution.py",
 		},
 	}

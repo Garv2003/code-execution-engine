@@ -3,6 +3,7 @@ package pushsub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -45,8 +46,16 @@ func (r *RedisClient) JobQueueLength(ctx context.Context) (int64, error) {
 	return r.client.LLen(ctx, "cee:job_queue").Result()
 }
 
+// popWait is how long PopJob waits for a job. Redis enforces it: giving up on
+// the client side instead could drop a job Redis had already handed over.
+const popWait = 2 * time.Second
+
+// PopJob returns the oldest job, or nil when none arrives within popWait.
 func (r *RedisClient) PopJob(ctx context.Context) (*models.Job, error) {
-	results, err := r.client.BRPop(ctx, 0, "cee:job_queue").Result()
+	results, err := r.client.BRPop(ctx, popWait, "cee:job_queue").Result()
+	if errors.Is(err, redis.Nil) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
