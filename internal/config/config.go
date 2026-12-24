@@ -34,8 +34,12 @@ type Config struct {
 	DockerRuntime        string
 	DatabaseURL          string
 	SandboxBackend       string
-	WarmPoolEnabled      bool
-	WarmPoolSize         int
+	// Native backend only.
+	NativeWorkDir   string
+	NativeUID       int
+	NativeGID       int
+	WarmPoolEnabled bool
+	WarmPoolSize    int
 }
 
 func Load() (*Config, error) {
@@ -95,6 +99,16 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("invalid WARM_POOL_SIZE: %w", err)
 	}
 
+	nativeUID, err := getEnvInt("NATIVE_UID", 0)
+	if err != nil {
+		return nil, fmt.Errorf("invalid NATIVE_UID: %w", err)
+	}
+
+	nativeGID, err := getEnvInt("NATIVE_GID", 0)
+	if err != nil {
+		return nil, fmt.Errorf("invalid NATIVE_GID: %w", err)
+	}
+
 	cfg := &Config{
 		Port:                 port,
 		MaxWorkers:           maxWorkers,
@@ -121,6 +135,9 @@ func Load() (*Config, error) {
 		DockerRuntime:        getEnv("DOCKER_RUNTIME", ""),
 		DatabaseURL:          getEnv("DATABASE_URL", ""),
 		SandboxBackend:       getEnv("SANDBOX_BACKEND", "docker"),
+		NativeWorkDir:        getEnv("NATIVE_WORKDIR", ""),
+		NativeUID:            nativeUID,
+		NativeGID:            nativeGID,
 		WarmPoolEnabled:      getEnvBool("WARM_POOL_ENABLED", false),
 		WarmPoolSize:         warmPoolSize,
 	}

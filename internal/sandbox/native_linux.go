@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -87,6 +86,10 @@ func (s *nativeSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 		}
 	}
 	for name, content := range job.Files {
+		// These are written on the host, so a name must stay in jobDir.
+		if !filepath.IsLocal(name) {
+			return nil, fmt.Errorf("file name %q leaves the job directory", name)
+		}
 		path := filepath.Join(jobDir, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 			return nil, fmt.Errorf("failed to prepare directory for %s: %w", name, err)
@@ -123,9 +126,11 @@ func (s *nativeSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 		}
 	}
 
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	stdoutBuf := newCappedBuffer(int(s.cfg.MaxOutputBytes))
+	stderrBuf := newCappedBuffer(int(s.cfg.MaxOutputBytes))
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+	cmd.WaitDelay = 2 * time.Second
 	if job.Stdin != "" {
 		cmd.Stdin = strings.NewReader(job.Stdin)
 	}
@@ -147,7 +152,7 @@ func (s *nativeSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 	oom := s.wasOOMKilled(cgroupPath)
 
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return &models.ExecutionResult{ID: job.ID, Timeout: true}, nil
+		return timeoutResult(job, stdoutBuf, stderrBuf, duration), nil
 	}
 
 	exitCode := 0
@@ -161,13 +166,14 @@ func (s *nativeSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 	}
 
 	return &models.ExecutionResult{
-		ID:         job.ID,
-		Stdout:     stdoutBuf.String(),
-		Stderr:     stderrBuf.String(),
-		ExitCode:   exitCode,
-		TimeUsed:   duration,
-		OOM:        oom,
-		MemoryUsed: s.peakMemory(cgroupPath),
+		OutputTruncated: stdoutBuf.Truncated() || stderrBuf.Truncated(),
+		ID:              job.ID,
+		Stdout:          stdoutBuf.String(),
+		Stderr:          stderrBuf.String(),
+		ExitCode:        exitCode,
+		TimeUsed:        duration,
+		OOM:             oom,
+		MemoryUsed:      s.peakMemory(cgroupPath),
 	}, nil
 }
 

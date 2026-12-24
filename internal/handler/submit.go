@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/garv2003/code-execution-engine/internal/db"
@@ -72,6 +74,14 @@ func (sh *SubmitHandler) Submit(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"error":"Unsupported language"}`))
 		return
+	}
+
+	for name := range req.Files {
+		if !fs.ValidPath(name) || name == "." || strings.ContainsAny(name, "\\\x00") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"file names must be relative paths inside the job directory"}`))
+			return
+		}
 	}
 
 	limit := sh.defaultTimeout

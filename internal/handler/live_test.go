@@ -149,3 +149,15 @@ func TestLiveOversizedSubmission(t *testing.T) {
 		t.Errorf("status %d, want 413", code)
 	}
 }
+
+func TestLiveFileNamesStayInsideTheJob(t *testing.T) {
+	srv := liveAPI(t, 0, 10)
+	for _, name := range []string{"../escape", "/etc/passwd", "a/../../b", `..\\escape`} {
+		if code, _ := submit(t, srv, `{"language":"python","files":{"`+name+`":"x"}}`); code != 400 {
+			t.Errorf("%s: status %d, want 400", name, code)
+		}
+	}
+	if code, _ := submit(t, srv, `{"language":"python","files":{"dir/data.txt":"x"}}`); code != 202 {
+		t.Errorf("a normal nested name was refused: status %d", code)
+	}
+}
