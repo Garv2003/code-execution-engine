@@ -88,16 +88,29 @@ Useful series (see `internal/metrics`):
 
 ## Results
 
-**Numbers must be measured against a live instance — do not fill these in from
-guesses.** Run the harness at each concurrency level and paste the printed
-values here.
+Each request submits a tiny Python program and waits for its output. Measured on 24 December 2026 by the
+[benchmark workflow](../.github/workflows/bench.yml) on a GitHub Actions runner (4 vCPUs, 15 GB, Docker 28.0.4), with
+the load generator on the same machine.
 
-_Measured on `<machine>` (CPU / RAM), `<language>`, engine `<git sha>`,
-`MAX_WORKERS=<n>` — fill after running._
+A new container for every run (the default):
 
-| Concurrency | Throughput (req/s) | p50 | p95 | p99 | Error % |
-|---|---|---|---|---|---|
-| 1   | _tbd_ | _tbd_ | _tbd_ | _tbd_ | _tbd_ |
-| 10  | _tbd_ | _tbd_ | _tbd_ | _tbd_ | _tbd_ |
-| 20  | _tbd_ | _tbd_ | _tbd_ | _tbd_ | _tbd_ |
-| 50  | _tbd_ | _tbd_ | _tbd_ | _tbd_ | _tbd_ |
+| Clients | Workers | Programs/s | p50 | p95 | p99 | Failed |
+|---|---|---|---|---|---|---|
+| 1 | 4 | 9.0 | 108 ms | 118 ms | 199 ms | 0 of 40 |
+| 4 | 4 | 23.4 | 167 ms | 202 ms | 211 ms | 0 of 120 |
+| 10 | 10 | 25.7 | 386 ms | 452 ms | 488 ms | 0 of 200 |
+| 50 | 10 | 25.3 | 1.9 s | 2.1 s | 2.2 s | 0 of 300 |
+| 500 | 10 | 25.3 | 19.4 s | 19.9 s | 20.0 s | 0 of 1000 |
+
+Throughput levels off at about 25 programs a second on this machine. More clients do not slow it down or cause
+failures; they wait longer in the queue.
+
+With the warm pool (10 idle containers):
+
+| Clients | Workers | Programs/s | p50 | p95 | p99 | Failed |
+|---|---|---|---|---|---|---|
+| 1 | 4 | 11.5 | 83 ms | 133 ms | 142 ms | 0 of 40 |
+| 10 | 10 | 15.2 | 650 ms | 910 ms | 1.2 s | 0 of 200 |
+
+The pool helps an idle server (83 ms instead of 108 ms) but hurts a busy one, where refilling it competes with the
+jobs. That is why it is off by default.

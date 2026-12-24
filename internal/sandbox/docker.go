@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,9 @@ type LanguageSpec struct {
 	TimeoutMS      int    `json:"timeout_ms"`
 	MemoryMB       int64  `json:"memory_mb"`
 	HealthCheck    string `json:"health_check_command"`
+	// PrepareCommand runs once per image, and its result is saved as a local
+	// image that jobs use instead. It is for slow work every job would repeat.
+	PrepareCommand string `json:"prepare_command"`
 }
 
 type LanguageConfig map[string]LanguageSpec
@@ -42,6 +47,7 @@ type DockerSandbox struct {
 	cfg       *config.Config
 	languages LanguageConfig
 
+	prepareMu  sync.Mutex
 	verifiedMu sync.Mutex
 	verified   map[string]struct{}
 
@@ -137,6 +143,10 @@ func (s *DockerSandbox) PrePullImages(ctx context.Context, languages []string) e
 		_, _ = io.Copy(io.Discard, reader)
 		reader.Close()
 		s.markVerified(spec.Image)
+		if _, err := s.ensureImage(ctx, lang, spec); err != nil {
+			slog.Error("Failed to prepare image", "language", lang, "error", err)
+			pullErrors = append(pullErrors, lang+": "+err.Error())
+		}
 	}
 	if len(pullErrors) > 0 {
 		return errors.New("failed to pull images: " + strings.Join(pullErrors, "; "))
@@ -148,7 +158,8 @@ func (s *DockerSandbox) VerifyRuntimes(ctx context.Context) error {
 	var verifyErrors []string
 	for lang, spec := range s.languages {
 		slog.Info("Verifying runtime image", "language", lang, "image", spec.Image)
-		if err := s.ensureImage(ctx, lang, spec.Image); err != nil {
+		var err error
+		if spec.Image, err = s.ensureImage(ctx, lang, spec); err != nil {
 			slog.Error("Failed to ensure runtime image", "language", lang, "error", err)
 			verifyErrors = append(verifyErrors, lang+": "+err.Error())
 			continue
@@ -237,6 +248,9 @@ func (s *DockerSandbox) buildHostConfig(spec LanguageSpec) *container.HostConfig
 			CPUQuota:       s.cfg.DockerCPUQuota,
 			PidsLimit:      int64Ptr(s.cfg.DockerPidsLimit),
 			OomKillDisable: boolPtr(false),
+			// Docker's default can be a billion. Some runtimes, such as Erlang
+			// on Alpine, loop over every possible descriptor when they start.
+			Ulimits: []*container.Ulimit{{Name: "nofile", Soft: 1024, Hard: 1024}},
 		},
 		NetworkMode:    "none",
 		CapDrop:        strslice.StrSlice{"ALL"},
@@ -263,7 +277,8 @@ func (s *DockerSandbox) Run(ctx context.Context, job *models.Job) (*models.Execu
 		return nil, errors.New("unsupported language: " + job.Language)
 	}
 
-	if err := s.ensureImage(ctx, job.Language, spec.Image); err != nil {
+	var err error
+	if spec.Image, err = s.ensureImage(ctx, job.Language, spec); err != nil {
 		return nil, err
 	}
 
@@ -465,7 +480,64 @@ func (c *cappedBuffer) Truncated() bool {
 	return c.truncated
 }
 
-func (s *DockerSandbox) ensureImage(ctx context.Context, language string, imageName string) error {
+// ensureImage makes the language's image available and returns the one to run.
+func (s *DockerSandbox) ensureImage(ctx context.Context, language string, spec LanguageSpec) (string, error) {
+	if err := s.ensurePulled(ctx, language, spec.Image); err != nil {
+		return "", err
+	}
+	if spec.PrepareCommand == "" {
+		return spec.Image, nil
+	}
+
+	sum := sha256.Sum256([]byte(spec.Image + "\x00" + spec.PrepareCommand))
+	prepared := fmt.Sprintf("cee-prepared-%s:%x", language, sum[:6])
+	s.prepareMu.Lock()
+	defer s.prepareMu.Unlock()
+	if s.isVerified(prepared) {
+		return prepared, nil
+	}
+	if _, _, err := s.cli.ImageInspectWithRaw(ctx, prepared); err != nil {
+		slog.Info("Preparing image", "language", language, "image", prepared)
+		if err := s.prepareImage(ctx, spec, prepared); err != nil {
+			return "", fmt.Errorf("prepare %s image: %w", language, err)
+		}
+	}
+	s.markVerified(prepared)
+	return prepared, nil
+}
+
+// prepareImage runs spec.PrepareCommand in a container without a network and
+// saves the result. The command comes from languages.json, not from a job, so
+// it may use more CPU and memory than one.
+func (s *DockerSandbox) prepareImage(ctx context.Context, spec LanguageSpec, tag string) error {
+	resp, err := s.cli.ContainerCreate(ctx, &container.Config{
+		Image:      spec.Image,
+		Cmd:        []string{"sh", "-c", spec.PrepareCommand},
+		WorkingDir: "/app",
+	}, &container.HostConfig{NetworkMode: "none"}, nil, nil, containerName("prepare-"+rand.Text()))
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = s.cli.ContainerRemove(context.Background(), resp.ID, container.RemoveOptions{Force: true})
+	}()
+	if err := s.cli.ContainerStart(ctx, resp.ID, container.StartOptions{}); err != nil {
+		return err
+	}
+	statusCh, errCh := s.cli.ContainerWait(ctx, resp.ID, container.WaitConditionNotRunning)
+	select {
+	case err := <-errCh:
+		return err
+	case status := <-statusCh:
+		if status.StatusCode != 0 {
+			return fmt.Errorf("command exited with code %d", status.StatusCode)
+		}
+	}
+	_, err = s.cli.ContainerCommit(ctx, resp.ID, container.CommitOptions{Reference: tag})
+	return err
+}
+
+func (s *DockerSandbox) ensurePulled(ctx context.Context, language string, imageName string) error {
 	if s.isVerified(imageName) {
 		return nil
 	}

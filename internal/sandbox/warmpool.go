@@ -131,7 +131,8 @@ func (p *warmPool) refill(ctx context.Context, lang string, spec LanguageSpec) {
 
 // create builds and starts one hardened, idle container ready to exec into.
 func (p *warmPool) create(ctx context.Context, lang string, spec LanguageSpec) (string, error) {
-	if err := p.s.ensureImage(ctx, lang, spec.Image); err != nil {
+	var err error
+	if spec.Image, err = p.s.ensureImage(ctx, lang, spec); err != nil {
 		return "", err
 	}
 

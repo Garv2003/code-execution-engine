@@ -13,6 +13,7 @@
     "filename": "main.go",
     "compile_command": "",
     "run_command": "go run /app/main.go",
+    "prepare_command": "go build std",
     "timeout_ms": 20000,
     "memory_mb": 512,
     "health_check_command": "go version"
