@@ -248,8 +248,7 @@ func (s *DockerSandbox) buildHostConfig(spec LanguageSpec) *container.HostConfig
 			CPUQuota:       s.cfg.DockerCPUQuota,
 			PidsLimit:      int64Ptr(s.cfg.DockerPidsLimit),
 			OomKillDisable: boolPtr(false),
-			// Docker's default can be a billion. Some runtimes, such as Erlang
-			// on Alpine, loop over every possible descriptor when they start.
+			// Docker's default can be a billion, which is no limit at all.
 			Ulimits: []*container.Ulimit{{Name: "nofile", Soft: 1024, Hard: 1024}},
 		},
 		NetworkMode:    "none",

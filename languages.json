@@ -157,7 +157,7 @@
     "image": "erlang:27-alpine",
     "filename": "solution.erl",
     "compile_command": "erlc -o /app /app/solution.erl",
-    "run_command": "erl -noshell -pa /app -eval 'solution:main(), init:stop().'",
+    "run_command": "erl -noshell -pa /app -eval 'solution:main(), halt().'",
     "timeout_ms": 5000,
     "memory_mb": 128,
     "health_check_command": "erl -eval 'erlang:display(erlang:system_info(otp_release)), halt().'  -noshell"
